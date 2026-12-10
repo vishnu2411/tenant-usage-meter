@@ -88,14 +88,23 @@ Response:
 
 ```json
 {
-  "metric": "api_calls",
+  "from": "2026-11-01T00:00:00Z",
+  "to": "2026-12-01T00:00:00Z",
   "granularity": "day",
-  "buckets": [
-    {"start": "2026-11-01T00:00:00Z", "quantity": 182311, "events": 60104}
-  ],
-  "total": {"quantity": 5129981, "events": 1700023}
+  "tz": "UTC",
+  "metrics": [
+    {
+      "metric": "api_calls",
+      "total": {"quantity": 5129981, "events": 1700023},
+      "buckets": [
+        {"start": "2026-11-01T00:00:00Z", "quantity": 182311, "events": 60104}
+      ]
+    }
+  ]
 }
 ```
+
+The response always holds a list of metrics, with one entry when `metric` is given, so clients handle a single shape. Buckets with no usage are omitted.
 
 ### 3.3 `GET /v1/events`
 

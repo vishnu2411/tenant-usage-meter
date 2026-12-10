@@ -10,7 +10,7 @@ import psycopg
 from fastapi import Depends, FastAPI, Response, status
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
-from app.api import events, tenants
+from app.api import events, tenants, usage
 from app.config import get_settings
 from app.db import create_pool, get_pool
 from app.security import KeyCache
@@ -53,6 +53,7 @@ app = FastAPI(title="Tenant Usage Meter", version="0.1.0", lifespan=lifespan)
 app.include_router(tenants.admin)
 app.include_router(tenants.router)
 app.include_router(events.router)
+app.include_router(usage.router)
 
 
 @app.get("/health", tags=["ops"])
