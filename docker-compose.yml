@@ -1,3 +1,6 @@
+x-database-url: &database-url
+  DATABASE_URL: postgresql://${POSTGRES_USER:-usage}:${POSTGRES_PASSWORD:-usage}@db:5432/${POSTGRES_DB:-usage}
+
 services:
   db:
     image: postgres:16
@@ -5,26 +8,122 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-usage}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-usage}
       POSTGRES_DB: ${POSTGRES_DB:-usage}
+    # Tuned for a write-heavy workload on a laptop-sized Docker VM (4+ GB).
+    command:
+      - postgres
+      # ~25% of the VM's memory for Postgres' own cache.
+      - -c
+      - shared_buffers=1GB
+      # Planner hint: how much the OS file cache can hold.
+      - -c
+      - effective_cache_size=3GB
+      # Fewer, larger checkpoints: less I/O and fewer full-page writes during bulk ingest.
+      - -c
+      - max_wal_size=8GB
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - checkpoint_completion_target=0.9
+      # Compress full-page images in WAL; cheap CPU for much less WAL I/O.
+      - -c
+      - wal_compression=lz4
+      # Faster index builds after the seed load.
+      - -c
+      - maintenance_work_mem=1GB
+      # Memory for sorts and hash aggregates per query step.
+      - -c
+      - work_mem=32MB
+      # SSD storage: random reads cost about the same as sequential ones.
+      - -c
+      - random_page_cost=1.1
+      # Enough for 4 app workers x 10 pooled connections, the seed and psql.
+      - -c
+      - max_connections=100
+      # Per-query statistics, used to measure and explain performance.
+      - -c
+      - shared_preload_libraries=pg_stat_statements
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    # Docker's default 64 MB /dev/shm is too small for parallel queries.
     shm_size: 1g
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 5s
+      interval: 2s
       timeout: 5s
-      retries: 10
+      retries: 30
+
+  # Runs pending migrations once, then exits. The app waits for it to succeed.
+  migrate:
+    build: .
+    command: ["python", "-m", "app.migrate"]
+    environment:
+      <<: *database-url
+    depends_on:
+      db:
+        condition: service_healthy
 
   app:
     build: .
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-usage}:${POSTGRES_PASSWORD:-usage}@db:5432/${POSTGRES_DB:-usage}
+      <<: *database-url
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-4}
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-2}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
+      DB_POOL_TIMEOUT_S: ${DB_POOL_TIMEOUT_S:-5}
+      # Local-dev default only. Set a real secret in .env anywhere else.
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key-change-me}
+      API_KEY_CACHE_TTL_S: ${API_KEY_CACHE_TTL_S:-60}
+      ROLLUP_ENABLED: ${ROLLUP_ENABLED:-true}
+      ROLLUP_INTERVAL_S: ${ROLLUP_INTERVAL_S:-1}
+      ROLLUP_BATCH_ROWS: ${ROLLUP_BATCH_ROWS:-50000}
     ports:
       - "${APP_PORT:-8000}:8000"
     depends_on:
-      db:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Loads the 50M-event dataset. Not started by "docker compose up":
+  #   docker compose --profile seed run --rm seed
+  # Writes tenant API keys to seed/output/api_keys.csv for load tests.
+  seed:
+    build: .
+    profiles: ["seed"]
+    command: ["python", "seed/seed.py"]
+    user: root  # so it can write to the bind-mounted output folder
+    environment:
+      <<: *database-url
+      SEED_EVENTS: ${SEED_EVENTS:-50000000}
+      SEED_TENANTS: ${SEED_TENANTS:-1000}
+      SEED_DAYS: ${SEED_DAYS:-180}
+      SEED_WORKERS: ${SEED_WORKERS:-8}
+    volumes:
+      - ./seed/output:/app/seed/output
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # Load tests (k6) against the app on the Docker network, e.g.:
+  #   docker compose --profile loadtest run --rm k6 run -e SCENARIO=mixed /loadtests/scenarios.js
+  k6:
+    image: grafana/k6:latest
+    profiles: ["loadtest"]
+    user: root  # so it can write summaries to the bind-mounted results folder
+    environment:
+      BASE_URL: http://app:8000
+    volumes:
+      - ./loadtests:/loadtests:ro
+      - ./loadtests/results:/results
+      - ./seed/output:/keys:ro
+    depends_on:
+      app:
         condition: service_healthy
 
 volumes:
