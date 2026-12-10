@@ -15,6 +15,7 @@ RUN python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml
 
 COPY app ./app
 COPY migrations ./migrations
+COPY seed/seed.py ./seed/seed.py
 
 RUN useradd --create-home --uid 10001 appuser
 USER appuser

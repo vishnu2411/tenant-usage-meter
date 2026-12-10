@@ -25,7 +25,37 @@ To override defaults, copy `.env.example` to `.env` and edit it.
 
 ### Seeding
 
-_TODO: command to load the 50M+ event dataset, expected runtime and disk size._
+With the stack running:
+
+```bash
+docker compose --profile seed run --rm seed
+```
+
+This loads 50M events from 1,000 tenants over the last 180 days. The tenant API keys are written to `seed/output/api_keys.csv`, which the load tests use. It refuses to run twice. Use `docker compose --profile seed run --rm seed python seed/seed.py --reset` to wipe all usage data and reseed. Set `SEED_EVENTS=1000000` for a quick run.
+
+The data is shaped to stress the system the way real traffic would:
+
+- **Skewed tenants.** The top 1% of tenants send about 40% of events. The smallest still send a few hundred.
+- **Skewed metrics.** Each tenant has 5 to 10 metrics, and a few of them carry most of the volume.
+- **Realistic time patterns.** Traffic follows a daily curve, weekends are 40% quieter, and volume grows 50% over the period.
+- **Properties.** 30% of events carry a small `properties` object.
+- **Time-ordered ids.** Event ids are UUIDv7.
+
+Rows are generated inside Postgres, so 50M rows never cross the network. The secondary index is rebuilt per partition after the load, and the hourly rollups are computed in one pass.
+
+These numbers were measured on a laptop with Docker Desktop (16 CPUs, 7.5 GB RAM):
+
+| Phase | Time |
+|---|---|
+| Generate 50M events (8 parallel connections) | 18.8 min (44k events/s) |
+| Rebuild secondary index on 11 partitions | 7.1 min |
+| Hourly rollups (13.8M rows) | 3.6 min |
+| Vacuum (freeze) and analyze | 5.2 min |
+| **Total** | **35 min** |
+
+Sizes: `usage_events` is 4.7 GB of table plus 4.9 GB of indexes. `usage_hourly` is 1.7 GB. The whole database is 11 GB.
+
+The hourly rollup has 13.8M rows for 50M events, because long-tail tenants rarely send more than one event per metric per hour. The rollup barely shrinks small tenants. It matters for large ones: the biggest tenant has 12.6M events but at most 744 hourly rows per metric in a 31-day window.
 
 ### Running locally without Docker
 

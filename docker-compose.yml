@@ -90,5 +90,25 @@ services:
       timeout: 3s
       retries: 10
 
+  # Loads the 50M-event dataset. Not started by "docker compose up":
+  #   docker compose --profile seed run --rm seed
+  # Writes tenant API keys to seed/output/api_keys.csv for load tests.
+  seed:
+    build: .
+    profiles: ["seed"]
+    command: ["python", "seed/seed.py"]
+    user: root  # so it can write to the bind-mounted output folder
+    environment:
+      <<: *database-url
+      SEED_EVENTS: ${SEED_EVENTS:-50000000}
+      SEED_TENANTS: ${SEED_TENANTS:-1000}
+      SEED_DAYS: ${SEED_DAYS:-180}
+      SEED_WORKERS: ${SEED_WORKERS:-8}
+    volumes:
+      - ./seed/output:/app/seed/output
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
 volumes:
   pgdata:
