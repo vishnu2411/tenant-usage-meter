@@ -4,7 +4,7 @@ A backend service that records usage events for a multi-tenant SaaS product and 
 
 Stack: Python 3.12, FastAPI, PostgreSQL 16.
 
-> Status: repository skeleton. Sections marked _TODO_ are filled in as the work lands.
+Each tenant sends batches of usage events (`api_calls`, `compute_ms`, and so on) with an API key, and reads back exact totals by hour, day or month, or pages through its raw events. Ingest is idempotent, so retries never double count. The service was measured against 50M seeded events. Design and reasoning: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
 
@@ -35,13 +35,13 @@ This loads 50M events from 1,000 tenants over the last 180 days. The tenant API 
 
 The data is shaped to stress the system the way real traffic would:
 
-- **Skewed tenants.** The top 1% of tenants send about 40% of events. The smallest still send a few hundred.
+- **Skewed tenants.** The top 1% of tenants send about 40% of events. The smallest still send about 10,000.
 - **Skewed metrics.** Each tenant has 5 to 10 metrics, and a few of them carry most of the volume.
 - **Realistic time patterns.** Traffic follows a daily curve, weekends are 40% quieter, and volume grows 50% over the period.
 - **Properties.** 30% of events carry a small `properties` object.
 - **Time-ordered ids.** Event ids are UUIDv7.
 
-Rows are generated inside Postgres, so 50M rows never cross the network. The secondary index is rebuilt per partition after the load, and the hourly rollups are computed in one pass.
+Rows are generated inside Postgres, so 50M rows never cross the network. The secondary index is rebuilt per partition after the load, finished months are sorted by tenant (see How we know it's fast), and the hourly rollups are computed in one pass.
 
 These numbers were measured on a laptop with Docker Desktop (16 CPUs, 7.5 GB RAM):
 
@@ -52,6 +52,8 @@ These numbers were measured on a laptop with Docker Desktop (16 CPUs, 7.5 GB RAM
 | Hourly rollups (13.8M rows) | 3.6 min |
 | Vacuum (freeze) and analyze | 5.2 min |
 | **Total** | **35 min** |
+
+The seed now also sorts finished months by tenant, one month at a time. When I did this by hand on the same data it took about 17 minutes in total, so expect a full seed to take nearly an hour.
 
 Sizes: `usage_events` is 4.7 GB of table plus 4.9 GB of indexes. `usage_hourly` is 1.7 GB. The whole database is 11 GB.
 
@@ -93,26 +95,105 @@ docker compose --profile loadtest run --rm k6 run -e SCENARIO=mixed -e WRITE_RAT
 ```
 app/            FastAPI application
   api/          HTTP routes
-  models/       database table definitions
   schemas/      request/response models
   services/     business logic and queries
   config.py     settings from environment
   db.py         connection pool
-migrations/     schema migrations
+  security.py   API key generation, hashing and cache
+  worker.py     rollup worker (leader-elected background task)
+  migrate.py    migration runner
+migrations/     numbered SQL migrations
 seed/           dataset generation and bulk loading
-loadtests/      concurrent read/write load tests
+loadtests/      k6 scenarios (read, write, mixed)
+docs/           design document
 tests/          unit and integration tests
 ```
 
 ## API
 
-_TODO: endpoints, request/response examples, how tenant isolation is enforced._
+Full interactive docs are at `/docs`. Tenants authenticate with `X-API-Key`. Admin endpoints use `X-Admin-Key`, set by `ADMIN_API_KEY`.
+
+| Method and path | Who | Purpose |
+|---|---|---|
+| `POST /v1/tenants` | admin | Create a tenant. Returns its first API key, shown once |
+| `POST /v1/tenants/{id}/api-keys` | admin | Issue another key, for rotation |
+| `POST /v1/tenants/{id}/api-keys/revoke` | admin | Revoke a key. It stops working within `API_KEY_CACHE_TTL_S` (60 s) |
+| `GET /v1/me` | tenant | Which tenant this key belongs to |
+| `POST /v1/events` | tenant | Ingest a batch of 1 to 1,000 events |
+| `GET /v1/usage` | tenant | Totals per metric by `hour`, `day` or `month` |
+| `GET /v1/events` | tenant | Raw events in time order, with cursor pagination |
+| `GET /health` | anyone | Liveness plus a database round trip. Returns 503 if the database is down |
+
+```bash
+# Create a tenant (local dev admin key from .env.example)
+curl -s -X POST localhost:8000/v1/tenants -H "X-Admin-Key: dev-admin-key-change-me" \
+     -H "Content-Type: application/json" -d '{"name": "acme"}'
+# -> {"id": 1001, "name": "acme", "created_at": "...", "api_key": "tum_..."}
+
+# Send events. event_id is the client's idempotency key, and UUIDv7 is recommended.
+curl -s -X POST localhost:8000/v1/events -H "X-API-Key: tum_..." -H "Content-Type: application/json" -d '{
+  "events": [{"event_id": "0193b5c2-7d1e-7a4b-9c3f-2b1e5d8a9f01", "metric": "api_calls",
+              "quantity": 3, "timestamp": "2026-12-10T10:01:00Z", "properties": {"region": "eu"}}]}'
+# -> 202 {"accepted": 1, "duplicates": 0}   (sending it again gives {"accepted": 0, "duplicates": 1})
+
+# Daily usage for the last week, with days starting at midnight in Tokyo
+curl -s "localhost:8000/v1/usage?granularity=day&tz=Asia/Tokyo&from=2026-12-04T00:00:00Z&to=2026-12-11T00:00:00Z" \
+     -H "X-API-Key: tum_..."
+# -> {"from": ..., "to": ..., "granularity": "day", "tz": "Asia/Tokyo",
+#     "metrics": [{"metric": "api_calls", "total": {"quantity": 3, "events": 1},
+#                  "buckets": [{"start": "2026-12-09T15:00:00Z", "quantity": 3, "events": 1}]}]}
+
+# Raw events, 100 per page. Pass next_cursor back to get the next page.
+curl -s "localhost:8000/v1/events?from=2026-12-09T00:00:00Z&to=2026-12-10T00:00:00Z&limit=100" -H "X-API-Key: tum_..."
+```
+
+**Ingest rules:**
+- Timestamps need a time zone and must fall between 35 days ago and 5 minutes from now.
+- `quantity` is a non-negative integer, in the metric's smallest unit.
+- `properties` may be at most 1 KB.
+- If any event is invalid, the whole batch is rejected with 422.
+
+**Read limits:**
+- `GET /v1/usage` widens `from` and `to` to whole hours. Its range is capped at 31 days for `hour` and 400 days otherwise.
+- `GET /v1/events` is capped at 31 days per request and 1,000 events per page.
+
+**Tenant isolation:**
+- The tenant id comes only from the API key, resolved in one FastAPI dependency. No endpoint accepts a tenant id from the request.
+- Every query filters on `tenant_id` first, and `tenant_id` leads every index.
+- Tests check that one tenant can't see another's usage or events.
 
 ## Key decisions
 
 The full design and the reasoning behind each choice are in [docs/DESIGN.md](docs/DESIGN.md).
 
-_TODO: short summary once implemented._
+1. **Clients send batches, and each batch is one SQL statement.**
+   - Up to 1,000 events per request go in through a single `INSERT ... SELECT FROM unnest(arrays)`, so there's one round trip and one commit per batch.
+   - Per-request overhead dominates single-event writes, so batching is the biggest throughput lever.
+2. **Idempotency comes from the client's `event_id`.**
+   - The primary key is `(tenant_id, event_id, occurred_at)` with `ON CONFLICT DO NOTHING`, so retries are safe and usage can feed billing.
+   - Trade-off: Postgres requires the partition key in unique keys, so resending the same id with a different timestamp counts as a new event.
+3. **Raw events are split into monthly partitions by event time.**
+   - Queries skip months outside their range, and retention is dropping a partition.
+   - There are only two indexes on the raw table, because every index slows every insert.
+   - There are no foreign keys on the hot path.
+   - Columns are ordered to avoid padding, and metric names become integer ids.
+4. **Writers append, and one worker merges.**
+   - Each batch appends pre-aggregated rows to `usage_hourly_delta` in the same statement. Updating shared hourly counters directly would make all writers for a busy tenant queue on the same row locks.
+   - A worker merges the appended rows into `usage_hourly` every second. It deletes and upserts in one transaction, so every row is counted exactly once, with no watermarks that could skip rows from transactions that commit out of order.
+   - The worker runs in every app process, and a Postgres advisory lock elects one leader.
+5. **Reads are exact and current.**
+   - Usage queries read `usage_hourly` plus the not-yet-merged rows, through a covering index (index-only scans).
+   - The cost depends on the number of hours in the range, not on how many events exist.
+   - Event listing uses cursor pagination, so page 10,000 costs the same as page 1.
+6. **Auth stays off the database.**
+   - Keys are 256-bit random strings, and only their SHA-256 hash is stored.
+   - Resolved keys are cached per worker for 60 s, so auth costs no query on the hot path. The trade-off is that a revoked key can keep working for up to 60 s.
+7. **Plain SQL, no ORM.**
+   - Partitioned DDL, data-modifying CTEs and `ON CONFLICT` read more clearly as SQL.
+   - Migrations are numbered `.sql` files, applied by a 50-line runner under an advisory lock.
+8. **One command starts everything, with nothing extra to run.**
+   - Postgres and the API run with no Redis and no queue.
+   - The section on 10x growth says when to add more pieces.
 
 ## How we know it's fast
 
@@ -158,8 +239,56 @@ _TODO: short summary once implemented._
 
 ## What breaks first at 10x
 
-_TODO: the first bottleneck as traffic and data grow 10x, the evidence for it, and the mitigation._
+At 10x, the data is 500M events and traffic is about 200k events/s of writes plus about 10 times the reads. In order:
+
+**1. Read CPU on long-range usage queries breaks first. This one is measured.**
+- Reads already plateau at about 450 to 550 req/s with the machine's CPUs full.
+- Postgres' share of that goes mostly to usage queries that sum many hourly rows. A 180-day monthly report for a big tenant sums tens of thousands of them.
+- 10 times the reads needs about 10 times the CPU, so this is the first wall.
+- 10 times the data barely changes the cost of a single query, because per-tenant cost depends on the time range. More tenants does mean more hourly rows overall.
+- **Fixes:**
+  - Add a daily rollup table maintained by the same worker. This cuts rows 24x for `day` and `month` queries.
+  - Cache closed periods. Usage for a finished day never changes, so it can be cached per tenant and range.
+  - Then add read replicas and more API instances.
+
+**2. Postgres' single-node write path breaks next. This one is extrapolated from the measurements.**
+- One node sustained 20k events/s alongside reads, and 50k events/s writes-only. 200k events/s is beyond what one Postgres node handles comfortably: every event costs a heap insert, two index inserts and WAL.
+- Each monthly partition would hold about 80M rows. Its primary key index (about 3 GB+) and secondary index would stop fitting in memory.
+- Once that happens, random UUIDv4 ids would turn every insert into a random disk read. UUIDv7 keeps inserts at the right-hand edge of each tenant's key range, which stays cached.
+- The v4-versus-v7 gap is predicted, not seen. At today's size the index fits in memory, and the write tests showed no gap.
+- **Fixes, in order:**
+  1. Require UUIDv7.
+  2. Switch to weekly partitions.
+  3. Put PgBouncer in front, so more API instances can share connections.
+  4. Add a log (Kafka or Redpanda) in front of ingest, so a write is acknowledged once it's in the log, and load it into Postgres with `COPY`. This changes the durability story, so it should be a deliberate choice.
+  5. Shard by `tenant_id` (Citus), since every query already leads with it.
+
+**3. Smaller things that would surface at the same time:**
+- **Every usage query scans the not-yet-merged rows in full,** because that table has no index. That's fine at the measured backlog of under 1,000 rows. At 10 times the write rate, the backlog and the read rate both grow, so give the table a `(tenant_id)` index or merge more often.
+- **The single rollup leader would merge about 10 times more rows per second.** It took about 30 ms per run at 20k events/s, so it still fits within its one-second interval. If needed, split it across `tenant_id % N` advisory locks.
+- **Sorting finished months becomes a heavier monthly job,** and it should run as `pg_repack` so it doesn't lock the table.
 
 ## With more time
 
-_TODO._
+- **Meet the read target.**
+  - Add the daily rollup table and the closed-period cache described above.
+  - Measure again with the load generator on a separate machine, so it doesn't compete with the database for CPU.
+  - Run 30- to 60-minute soak tests to catch effects from vacuum and checkpoints.
+  - Find the cause of the one ~10-second stall seen under mixed load.
+- **Operations.**
+  - Prometheus metrics, including rollup lag and backlog, ingest rate and pool waits.
+  - OpenTelemetry tracing.
+  - A scheduled job to create partitions, drop old raw partitions while keeping hourly rollups, and `pg_repack` finished months.
+- **Safety.**
+  - Row-level security as a second isolation layer.
+  - Per-tenant rate limits and quotas.
+  - A cap on distinct metrics per tenant, so one tenant can't create unlimited metric names.
+  - Instant key revocation across workers with `LISTEN/NOTIFY`.
+- **Correctness edges.**
+  - 15-minute buckets, so day boundaries are exact in half-hour time zones such as India.
+  - Correction events (negative adjustments) for billing disputes.
+- **Engineering.**
+  - A separate test database. Tests currently leave throwaway tenants in the dev database.
+  - CI running lint and tests on every push.
+  - An end-to-end test of the full seed, including its sorting step.
+  - A faster JSON encoder for large hourly responses.

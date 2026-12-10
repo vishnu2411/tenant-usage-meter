@@ -1,6 +1,6 @@
 # Design: Tenant Usage Meter
 
-Status: proposed (step 1 of the build). Every later step implements a part of this document, and the README will link back here for the reasoning.
+Status: implemented. This was written before any code. Section 13 lists what changed once the system was built and measured, and the README has the measured numbers.
 
 ## 1. Goals and assumptions
 
@@ -333,3 +333,12 @@ Tests are written with each step rather than at the end.
 - Metrics and tracing (Prometheus, OpenTelemetry) and an ingest-lag alert
 - A load-test run on cloud hardware alongside the laptop numbers
 - Retention jobs that drop old raw partitions while keeping hourly rollups forever
+
+## 13. What changed after building and measuring
+
+- **The `usage_hourly` primary key now carries `quantity` and `events` (migration 0003).** Under load, each hourly row cost a separate visit to the table, because one tenant's rows were scattered across it. With the totals in the index, usage reads are index-only. The cost is that rollup updates can no longer be HOT updates, which is cheap because only the rollup worker writes this table.
+- **Finished months are sorted by `(tenant_id, occurred_at)`.** Live ingest interleaves tenants, so one page of events touched about 100 pages on disk. Sorting a finished month cut that to 5. The seed does this with `CLUSTER`, one month at a time. In production it would be `pg_repack`.
+- **The rollup table is larger than expected:** 13.8M hourly rows for 50M events. Small tenants rarely send more than one event per metric per hour. The rollup still bounds per-tenant query cost, but it compresses only big tenants.
+- **The read target was missed on the test machine.** Section 9 aimed for p95 under 50 ms at 100 concurrent readers. Measured on one laptop that also ran the load generator, p95 was 65 ms at 10 readers, and throughput plateaued at about 500 req/s with the CPU full. The next step is a daily rollup table; see the README.
+- **The 10x hypothesis was revised.** Section 10 predicted the write path would break first. The measurements show that read CPU on long-range usage queries hits the wall first. The write-path risk still stands as the second item.
+- **The usage response always holds a list of metrics** (section 3.2 shows the final shape). `metrics.id` is an `integer`, not a `smallint`.
