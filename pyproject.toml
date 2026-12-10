@@ -34,3 +34,6 @@ target-version = "py312"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# Windows-only selector loop policy in tests/conftest.py; deprecated, still needed by psycopg async.
+filterwarnings = ["ignore:.*(WindowsSelectorEventLoopPolicy|set_event_loop_policy).*:DeprecationWarning"]

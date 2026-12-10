@@ -73,6 +73,9 @@ services:
       DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-2}
       DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
       DB_POOL_TIMEOUT_S: ${DB_POOL_TIMEOUT_S:-5}
+      # Local-dev default only. Set a real secret in .env anywhere else.
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key-change-me}
+      API_KEY_CACHE_TTL_S: ${API_KEY_CACHE_TTL_S:-60}
     ports:
       - "${APP_PORT:-8000}:8000"
     depends_on:

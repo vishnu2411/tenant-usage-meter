@@ -8,16 +8,20 @@ import psycopg
 from fastapi import Depends, FastAPI, Response, status
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
+from app.api import tenants
 from app.config import get_settings
 from app.db import create_pool, get_pool
+from app.security import KeyCache
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    pool = create_pool(get_settings())
+    settings = get_settings()
+    pool = create_pool(settings)
     # Fail at startup, not on the first request, if the database is unreachable.
     await pool.open(wait=True, timeout=30)
     app.state.pool = pool
+    app.state.key_cache = KeyCache(ttl_s=settings.api_key_cache_ttl_s)
     try:
         yield
     finally:
@@ -25,6 +29,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Tenant Usage Meter", version="0.1.0", lifespan=lifespan)
+app.include_router(tenants.admin)
+app.include_router(tenants.router)
 
 
 @app.get("/health", tags=["ops"])

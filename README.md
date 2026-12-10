@@ -42,6 +42,8 @@ On Windows, prefer the Docker setup for running the API: psycopg's async driver 
 
 ### Tests and load tests
 
+Integration tests run against the local Postgres (`docker compose up -d db`, then `python -m app.migrate`). They create throwaway tenants in that database.
+
 ```bash
 pytest
 ```
