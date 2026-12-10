@@ -76,6 +76,9 @@ services:
       # Local-dev default only. Set a real secret in .env anywhere else.
       ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key-change-me}
       API_KEY_CACHE_TTL_S: ${API_KEY_CACHE_TTL_S:-60}
+      ROLLUP_ENABLED: ${ROLLUP_ENABLED:-true}
+      ROLLUP_INTERVAL_S: ${ROLLUP_INTERVAL_S:-1}
+      ROLLUP_BATCH_ROWS: ${ROLLUP_BATCH_ROWS:-50000}
     ports:
       - "${APP_PORT:-8000}:8000"
     depends_on:

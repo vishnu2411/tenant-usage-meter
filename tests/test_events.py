@@ -30,6 +30,19 @@ def db_rows(sql: str, *params) -> list[tuple]:
         return conn.execute(sql, params).fetchall()
 
 
+def hourly_totals(tenant_id: int) -> list[tuple]:
+    """Per metric and hour: rolled-up totals plus not-yet-rolled-up deltas."""
+    return db_rows(
+        "SELECT m.name, s.hour, sum(s.quantity)::bigint, sum(s.events)::bigint FROM ("
+        "  SELECT metric_id, hour, quantity, events FROM usage_hourly WHERE tenant_id = %s"
+        "  UNION ALL"
+        "  SELECT metric_id, hour, quantity, events FROM usage_hourly_delta WHERE tenant_id = %s"
+        ") s JOIN metrics m ON m.id = s.metric_id GROUP BY 1, 2 ORDER BY 1, 2",
+        tenant_id,
+        tenant_id,
+    )
+
+
 async def test_ingest_stores_events_and_hourly_deltas(client: AsyncClient) -> None:
     tid, headers = await new_tenant(client)
     hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
@@ -44,13 +57,7 @@ async def test_ingest_stores_events_and_hourly_deltas(client: AsyncClient) -> No
     assert resp.json() == {"accepted": 3, "duplicates": 0}
 
     assert db_rows("SELECT count(*) FROM usage_events WHERE tenant_id = %s", tid) == [(3,)]
-    deltas = db_rows(
-        "SELECT m.name, d.hour, sum(d.quantity), sum(d.events) FROM usage_hourly_delta d"
-        " JOIN metrics m ON m.id = d.metric_id WHERE d.tenant_id = %s"
-        " GROUP BY 1, 2 ORDER BY 1",
-        tid,
-    )
-    assert deltas == [("api_calls", hour, 7, 2), ("storage_bytes", hour, 100, 1)]
+    assert hourly_totals(tid) == [("api_calls", hour, 7, 2), ("storage_bytes", hour, 100, 1)]
 
 
 async def test_retried_batch_is_not_counted_twice(client: AsyncClient) -> None:
@@ -60,9 +67,7 @@ async def test_retried_batch_is_not_counted_twice(client: AsyncClient) -> None:
     retry = await client.post("/v1/events", json=batch, headers=headers)
     assert first.json() == {"accepted": 2, "duplicates": 0}
     assert retry.json() == {"accepted": 0, "duplicates": 2}
-    assert db_rows(
-        "SELECT sum(quantity), sum(events) FROM usage_hourly_delta WHERE tenant_id = %s", tid
-    ) == [(11, 2)]
+    assert [(q, n) for _, _, q, n in hourly_totals(tid)] == [(11, 2)]
 
 
 async def test_duplicate_inside_one_batch_is_stored_once(client: AsyncClient) -> None:

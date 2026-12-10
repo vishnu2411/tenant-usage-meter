@@ -24,6 +24,13 @@ class Settings(BaseSettings):
     # longest a revoked key can keep working.
     api_key_cache_ttl_s: float = 60.0
 
+    # Background rollup of usage_hourly_delta into usage_hourly. Runs in every
+    # process; an advisory lock makes only one of them active.
+    rollup_enabled: bool = True
+    rollup_interval_s: float = 1.0
+    # Max delta rows merged per transaction.
+    rollup_batch_rows: int = 50_000
+
 
 @lru_cache
 def get_settings() -> Settings:

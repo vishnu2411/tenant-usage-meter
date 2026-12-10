@@ -10,6 +10,9 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 os.environ.setdefault("ADMIN_API_KEY", "test-admin-key-0123456789")
+# Tests run rollups explicitly. (If the Docker app is running, its worker may
+# also drain deltas; tests therefore check delta + hourly totals together.)
+os.environ.setdefault("ROLLUP_ENABLED", "false")
 
 # psycopg's async driver needs a selector event loop; Windows defaults to proactor.
 if sys.platform == "win32":
