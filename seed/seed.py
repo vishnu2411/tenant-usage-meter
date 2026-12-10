@@ -123,7 +123,7 @@ def reset(conn: psycopg.Connection) -> None:
     # Restore the key if an earlier run died mid-rollup (see main).
     conn.execute(
         "DO $$ BEGIN IF to_regclass('usage_hourly_pkey') IS NULL THEN"
-        " ALTER TABLE usage_hourly ADD PRIMARY KEY (tenant_id, metric_id, hour);"
+        " ALTER TABLE usage_hourly ADD PRIMARY KEY (tenant_id, metric_id, hour) INCLUDE (quantity, events);"
         " END IF; END $$"
     )
 
@@ -206,6 +206,37 @@ def build_index(part: str) -> None:
         conn.execute(f"ALTER INDEX {SECONDARY_INDEX} ATTACH PARTITION {part}_tenant_time_idx")
 
 
+def past_month_partitions(conn: psycopg.Connection) -> list[str]:
+    """Partitions whose whole month is over: their rows will never change again."""
+    return [
+        r[0]
+        for r in conn.execute(
+            "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid"
+            " WHERE i.inhparent = 'usage_events'::regclass"
+            "   AND c.relname ~ '^usage_events_\\d{4}_\\d{2}$'"
+            "   AND to_date(right(c.relname, 7), 'YYYY_MM')"
+            "       < date_trunc('month', now() AT TIME ZONE 'UTC')"
+            " ORDER BY 1"
+        )
+    ]
+
+
+def cluster(part: str) -> None:
+    """Rewrite a closed month in (tenant_id, occurred_at) order.
+
+    Live ingest interleaves all tenants, so one tenant's events for a day are
+    spread over thousands of pages, and a page of 100 events costs ~100 random
+    reads. Once a month is closed it never changes, so sorting it once puts a
+    tenant's events side by side: the same page then costs a few reads.
+    In production this is a monthly job with pg_repack (no long lock); here
+    plain CLUSTER is fine because nothing else is running. The current month
+    is left as live ingest leaves it, so measurements stay honest.
+    """
+    with connect() as conn:
+        conn.execute("SET maintenance_work_mem = '256MB'")
+        conn.execute(f"CLUSTER {part} USING {part}_tenant_time_idx")
+
+
 def vacuum(part: str) -> None:
     with connect() as conn:
         conn.execute(f"VACUUM (FREEZE, ANALYZE) {part}")
@@ -269,6 +300,15 @@ def main() -> None:
     log(f"built secondary index on {len(parts)} partitions in {time.perf_counter() - t:,.0f}s")
 
     t = time.perf_counter()
+    with connect() as conn:
+        closed = past_month_partitions(conn)
+    # One at a time: each CLUSTER sorts a whole month in memory and on disk.
+    # Six in parallel exhausted a 7.5 GB Docker VM and crashed Postgres.
+    for part in closed:
+        cluster(part)
+    log(f"clustered {len(closed)} closed monthly partitions in {time.perf_counter() - t:,.0f}s")
+
+    t = time.perf_counter()
     # Seeded tenants are new, so their rows can't clash with existing ones.
     # The rollup worker's upserts fail (and retry later, losing nothing) while
     # the key is missing; seeding generates no deltas, so it is idle anyway.
@@ -277,7 +317,10 @@ def main() -> None:
     run_parallel(rollup_partition, [(p,) for p in parts])
     with connect() as conn:
         conn.execute("SET maintenance_work_mem = '1GB'")
-        conn.execute("ALTER TABLE usage_hourly ADD PRIMARY KEY (tenant_id, metric_id, hour)")
+        conn.execute(
+            "ALTER TABLE usage_hourly ADD PRIMARY KEY (tenant_id, metric_id, hour)"
+            " INCLUDE (quantity, events)"  # same as migration 0003
+        )
     log(f"computed hourly rollups in {time.perf_counter() - t:,.0f}s")
 
     t = time.perf_counter()

@@ -110,5 +110,21 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Load tests (k6) against the app on the Docker network, e.g.:
+  #   docker compose --profile loadtest run --rm k6 run -e SCENARIO=mixed /loadtests/scenarios.js
+  k6:
+    image: grafana/k6:latest
+    profiles: ["loadtest"]
+    user: root  # so it can write summaries to the bind-mounted results folder
+    environment:
+      BASE_URL: http://app:8000
+    volumes:
+      - ./loadtests:/loadtests:ro
+      - ./loadtests/results:/results
+      - ./seed/output:/keys:ro
+    depends_on:
+      app:
+        condition: service_healthy
+
 volumes:
   pgdata:

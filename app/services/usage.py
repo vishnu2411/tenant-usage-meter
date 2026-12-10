@@ -10,30 +10,35 @@ from psycopg import AsyncConnection
 
 # Rolled-up totals plus deltas the worker hasn't merged yet, so results are
 # exact and current. Cost depends on the number of hours in the range, not on
-# how many events the tenant has. The metric filter goes through the small
-# metrics table so usage_hourly is always read by its primary key
-# (tenant_id, metric_id, hour).
+# how many events the tenant has.
+# - The tenant's metric ids are computed once (an InitPlan) and used as an
+#   index condition, so usage_hourly is read by its covering primary key
+#   (tenant_id, metric_id, hour) INCLUDE (quantity, events): index-only.
+# - Aggregation happens before metric names are joined back, so the union is
+#   scanned once, not once per metric.
 _USAGE_SQL = """
-WITH wanted AS (
+WITH wanted AS MATERIALIZED (
     SELECT id, name FROM metrics
     WHERE tenant_id = %(tenant_id)s AND (%(metric)s::text IS NULL OR name = %(metric)s::text)
+),
+agg AS (
+    SELECT metric_id, date_trunc(%(granularity)s, hour, %(tz)s) AS bucket,
+           sum(quantity)::bigint AS quantity, sum(events)::bigint AS events
+    FROM (
+        SELECT metric_id, hour, quantity, events FROM usage_hourly
+        WHERE tenant_id = %(tenant_id)s AND metric_id = ANY(ARRAY(SELECT id FROM wanted))
+          AND hour >= %(start)s AND hour < %(end)s
+        UNION ALL
+        SELECT metric_id, hour, quantity, events FROM usage_hourly_delta
+        WHERE tenant_id = %(tenant_id)s AND metric_id = ANY(ARRAY(SELECT id FROM wanted))
+          AND hour >= %(start)s AND hour < %(end)s
+    ) s
+    GROUP BY 1, 2
 )
-SELECT w.name, date_trunc(%(granularity)s, s.hour, %(tz)s) AS bucket,
-       sum(s.quantity)::bigint, sum(s.events)::bigint
-FROM (
-    SELECT metric_id, hour, quantity, events FROM usage_hourly
-    WHERE tenant_id = %(tenant_id)s AND metric_id IN (SELECT id FROM wanted)
-      AND hour >= %(start)s AND hour < %(end)s
-    UNION ALL
-    SELECT metric_id, hour, quantity, events FROM usage_hourly_delta
-    WHERE tenant_id = %(tenant_id)s AND metric_id IN (SELECT id FROM wanted)
-      AND hour >= %(start)s AND hour < %(end)s
-) s
-JOIN wanted w ON w.id = s.metric_id
-GROUP BY w.name, bucket
-ORDER BY w.name, bucket
+SELECT w.name, a.bucket, a.quantity, a.events
+FROM agg a JOIN wanted w ON w.id = a.metric_id
+ORDER BY w.name, a.bucket
 """
-
 
 async def usage(
     conn: AsyncConnection,
