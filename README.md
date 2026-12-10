@@ -63,7 +63,9 @@ _TODO: endpoints, request/response examples, how tenant isolation is enforced._
 
 ## Key decisions
 
-_TODO: data model, partitioning and indexing, ingestion path, aggregation strategy, tenant isolation, and the trade-offs behind each._
+The full design and the reasoning behind each choice are in [docs/DESIGN.md](docs/DESIGN.md).
+
+_TODO: short summary once implemented._
 
 ## How we know it's fast
 
