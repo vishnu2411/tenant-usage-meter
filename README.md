@@ -4,7 +4,7 @@ A backend service that records usage events for a multi-tenant SaaS product and 
 
 Stack: Python 3.12, FastAPI, PostgreSQL 16.
 
-Each tenant sends batches of usage events (`api_calls`, `compute_ms`, and so on) with an API key, and reads back exact totals by hour, day or month, or pages through its raw events. Ingest is idempotent, so retries never double count. The service was measured against 50M seeded events. Design and reasoning: [docs/DESIGN.md](docs/DESIGN.md).
+Each tenant sends batches of usage events (`api_calls`, `compute_ms`, and so on) with an API key, and reads back exact totals by hour, day or month, or pages through its raw events. Ingest is idempotent, so retries never double count. The service was measured against 50M seeded events. Design and reasoning: [docs/DESIGN.md](docs/DESIGN.md). Every decision, with alternatives and trade-offs: [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Quick start
 
@@ -105,7 +105,7 @@ app/            FastAPI application
 migrations/     numbered SQL migrations
 seed/           dataset generation and bulk loading
 loadtests/      k6 scenarios (read, write, mixed)
-docs/           design document
+docs/           design document and decisions log
 tests/          unit and integration tests
 ```
 
@@ -164,7 +164,7 @@ curl -s "localhost:8000/v1/events?from=2026-12-09T00:00:00Z&to=2026-12-10T00:00:
 
 ## Key decisions
 
-The full design and the reasoning behind each choice are in [docs/DESIGN.md](docs/DESIGN.md).
+The full design is in [docs/DESIGN.md](docs/DESIGN.md). [docs/DECISIONS.md](docs/DECISIONS.md) logs all 50 decisions, from step 1 to step 10, each with the alternatives considered, the trade-off and any later revision. The most important ones:
 
 1. **Clients send batches, and each batch is one SQL statement.**
    - Up to 1,000 events per request go in through a single `INSERT ... SELECT FROM unnest(arrays)`, so there's one round trip and one commit per batch.

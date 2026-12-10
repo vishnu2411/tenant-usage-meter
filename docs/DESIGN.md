@@ -1,6 +1,6 @@
 # Design: Tenant Usage Meter
 
-Status: implemented. This was written before any code. Section 13 lists what changed once the system was built and measured, and the README has the measured numbers.
+Status: implemented. This was written before any code. Section 13 lists what changed once the system was built and measured. [DECISIONS.md](DECISIONS.md) logs every decision with alternatives and trade-offs, and the README has the measured numbers.
 
 ## 1. Goals and assumptions
 
