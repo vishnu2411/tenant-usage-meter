@@ -1,4 +1,41 @@
-"""FastAPI application entrypoint.
+"""FastAPI application entrypoint."""
 
-Placeholder: the app instance and routers are added in a later commit.
-"""
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated
+
+import psycopg
+from fastapi import Depends, FastAPI, Response, status
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
+
+from app.config import get_settings
+from app.db import create_pool, get_pool
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    pool = create_pool(get_settings())
+    # Fail at startup, not on the first request, if the database is unreachable.
+    await pool.open(wait=True, timeout=30)
+    app.state.pool = pool
+    try:
+        yield
+    finally:
+        await pool.close()
+
+
+app = FastAPI(title="Tenant Usage Meter", version="0.1.0", lifespan=lifespan)
+
+
+@app.get("/health", tags=["ops"])
+async def health(
+    response: Response, pool: Annotated[AsyncConnectionPool, Depends(get_pool)]
+) -> dict[str, str]:
+    """Liveness plus a round trip to Postgres. Returns 503 if the database is unreachable."""
+    try:
+        async with pool.connection(timeout=2) as conn:
+            await conn.execute("SELECT 1")
+    except (psycopg.Error, PoolTimeout):
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {"status": "degraded", "database": "unreachable"}
+    return {"status": "ok", "database": "ok"}

@@ -14,7 +14,10 @@ Requires Docker with Compose v2.
 docker compose up --build
 ```
 
+This starts Postgres, applies pending migrations (a one-shot `migrate` service), then starts the API with 4 uvicorn workers.
+
 - API: http://localhost:8000
+- Health check: http://localhost:8000/health (503 if the database is unreachable)
 - OpenAPI docs: http://localhost:8000/docs
 - Postgres: `localhost:5432` (user/password/db `usage`, see `.env.example`)
 
@@ -30,8 +33,12 @@ _TODO: command to load the 50M+ event dataset, expected runtime and disk size._
 python -m venv .venv
 .venv\Scripts\activate        # Windows (source .venv/bin/activate on macOS/Linux)
 pip install -e ".[dev]"
+docker compose up -d db
+python -m app.migrate
 uvicorn app.main:app --reload
 ```
+
+On Windows, prefer the Docker setup for running the API: psycopg's async driver does not work with Windows' default asyncio event loop.
 
 ### Tests and load tests
 
